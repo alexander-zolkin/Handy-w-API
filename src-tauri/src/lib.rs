@@ -340,7 +340,12 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                 cancel_current_operation(app);
             }
             "quit" => {
+                // adzol: free the speech server's models when Handy quits.
+                tray::unload_remote_on_quit(app);
                 app.exit(0);
+            }
+            "remote_open_page" => {
+                tray::open_remote_page(app);
             }
             id if id.starts_with("model_select:") => {
                 let model_id = id.strip_prefix("model_select:").unwrap().to_string();

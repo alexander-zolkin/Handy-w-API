@@ -54,7 +54,9 @@ impl TrayIconState {
 
 /// adzol: model ids offered by the custom (OpenAI-compatible) speech server,
 /// refreshed in the background so building the menu never waits on the network.
-static REMOTE_MODELS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// `(id, loaded)`; `loaded` comes from the server's `/models` entries (STT Hub
+/// reports it; other servers simply show every model as not loaded).
+static REMOTE_MODELS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 
 /// Everything the tray *menu* (and tooltip) depends on. When two snapshots
 /// compare equal the menu is not rebuilt.
@@ -77,7 +79,7 @@ struct MenuInputs {
     /// The language submenu, when the selected model has languages to pick.
     language: Option<LanguageMenu>,
     /// adzol: models listed by the custom speech server's `/v1/models`.
-    remote_models: Vec<String>,
+    remote_models: Vec<(String, bool)>,
     /// adzol: the server model in use, when transcription is remote.
     remote_active: Option<String>,
     /// adzol: `host:port` of the custom speech server; empty when unset.
@@ -787,11 +789,16 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
                     None::<&str>,
                 )?)?;
             }
-            for model in &inputs.remote_models {
+            for (model, loaded) in &inputs.remote_models {
                 let is_active = inputs.remote_active.as_deref() == Some(model.as_str());
                 let item_id = format!("remote_model_select:{}", model);
+                let label = if *loaded {
+                    format!("{}   · {}", model, if ru { "в памяти" } else { "loaded" })
+                } else {
+                    model.clone()
+                };
                 let item =
-                    CheckMenuItem::with_id(app, &item_id, model, true, is_active, None::<&str>)?;
+                    CheckMenuItem::with_id(app, &item_id, &label, true, is_active, None::<&str>)?;
                 model_submenu.append(&item)?;
             }
         }
@@ -821,6 +828,18 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
                 &quit_i,
             ],
         )?;
+        // adzol: right after "Unload Model": open the speech server's page.
+        if !inputs.remote_host.is_empty() {
+            let label = if inputs.locale.starts_with("ru") {
+                "Модели на сервере…"
+            } else {
+                "Server models…"
+            };
+            menu.insert(
+                &MenuItem::with_id(app, "remote_open_page", label, true, None::<&str>)?,
+                6,
+            )?;
+        }
         // Right below the model submenu: version, separator, copy, separator, model.
         if let Some(language) = &inputs.language {
             menu.insert(&language_submenu(app, &strings, language)?, 5)?;
@@ -1151,6 +1170,7 @@ pub fn unload_remote_model(app: &AppHandle) -> bool {
     }
     let api_key = settings.active_remote_speech_api_key();
     let url = format!("{}/models/unload", provider.base_url.trim().trim_end_matches('/'));
+    let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let form = reqwest::multipart::Form::new().text("model", model.clone());
         let mut request = reqwest::Client::new()
@@ -1171,8 +1191,87 @@ pub fn unload_remote_model(app: &AppHandle) -> bool {
             ),
             Err(e) => warn!("Remote speech unload of {} failed: {}", model, e),
         }
+        refresh_remote_models(&app).await;
     });
     true
+}
+
+/// adzol: open the custom speech server's own page (STT Hub: model list,
+/// status, picker) in the default browser.
+pub fn open_remote_page(app: &AppHandle) {
+    use tauri_plugin_opener::OpenerExt;
+    let settings = settings::get_settings(app);
+    let Some(provider) = settings.remote_speech_provider("custom") else {
+        return;
+    };
+    let base = provider.base_url.trim();
+    if base.is_empty() {
+        return;
+    }
+    let scheme = if base.starts_with("https://") { "https" } else { "http" };
+    let url = format!("{}://{}/", scheme, host_of(base));
+    if let Err(e) = app.opener().open_url(&url, None::<&str>) {
+        warn!("Failed to open {}: {}", url, e);
+    }
+}
+
+/// adzol: on Quit, ask the speech server to unload every model (frees its
+/// RAM/VRAM). Waits at most 3 s so quitting never hangs.
+pub fn unload_remote_on_quit(app: &AppHandle) {
+    let settings = settings::get_settings(app);
+    let Some(provider) = settings.remote_speech_provider("custom").cloned() else {
+        return;
+    };
+    if provider.base_url.trim().is_empty() {
+        return;
+    }
+    let api_key = settings
+        .remote_speech_api_keys
+        .get("custom")
+        .cloned()
+        .unwrap_or_default();
+    let url = format!("{}/models/unload", provider.base_url.trim().trim_end_matches('/'));
+    let result = tauri::async_runtime::block_on(async move {
+        let form = reqwest::multipart::Form::new().text("model", String::new());
+        let mut request = reqwest::Client::new()
+            .post(&url)
+            .multipart(form)
+            .timeout(std::time::Duration::from_secs(3));
+        if !api_key.trim().is_empty() {
+            request = request.bearer_auth(api_key.trim());
+        }
+        request.send().await
+    });
+    match result {
+        Ok(response) => info!("Speech server models unloaded on quit ({})", response.status()),
+        Err(e) => warn!("Could not unload speech server models on quit: {}", e),
+    }
+}
+
+/// adzol: `(id, loaded)` from an OpenAI-compatible `/models` listing.
+async fn fetch_remote_models(base_url: &str, api_key: &str) -> Result<Vec<(String, bool)>, String> {
+    let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
+    let mut request = reqwest::Client::new()
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(5));
+    if !api_key.trim().is_empty() {
+        request = request.bearer_auth(api_key.trim());
+    }
+    let response = request.send().await.map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let body: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
+    let mut models = Vec::new();
+    if let Some(data) = body.get("data").and_then(|d| d.as_array()) {
+        for entry in data {
+            if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
+                let loaded = entry.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false);
+                models.push((id.to_string(), loaded));
+            }
+        }
+    }
+    Ok(models)
 }
 
 /// Refresh the custom speech server's model list once a minute in the
@@ -1183,7 +1282,7 @@ pub fn spawn_remote_model_refresher(app: &AppHandle) {
         .name("remote-models".into())
         .spawn(move || loop {
             tauri::async_runtime::block_on(refresh_remote_models(&app));
-            std::thread::sleep(std::time::Duration::from_secs(60));
+            std::thread::sleep(std::time::Duration::from_secs(5));
         });
 }
 
@@ -1196,7 +1295,7 @@ pub async fn refresh_remote_models(app: &AppHandle) {
                 .get("custom")
                 .cloned()
                 .unwrap_or_default();
-            match crate::speech_client::fetch_models(provider, &key).await {
+            match fetch_remote_models(&provider.base_url, &key).await {
                 Ok(models) => models,
                 Err(e) => {
                     debug!("Remote speech models unavailable: {}", e);
