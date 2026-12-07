@@ -533,7 +533,11 @@ impl AudioRecordingManager {
             let app_handle = app.clone();
             Arc::new(move |levels| utils::emit_levels(&app_handle, &levels))
         };
-        let on_audio: AudioFrameCallback = Arc::new(move |frame| stream_router.feed(frame));
+        let on_audio: AudioFrameCallback = Arc::new(move |frame| {
+            stream_router.feed(frame);
+            // adzol: also to a live stream on the speech server, if one is open.
+            crate::remote_stream::feed(frame);
+        });
 
         let manager = Self {
             state: Arc::new(Mutex::new(RecordingState::Idle)),

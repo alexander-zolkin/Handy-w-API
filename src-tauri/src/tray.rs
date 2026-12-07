@@ -56,7 +56,8 @@ impl TrayIconState {
 /// refreshed in the background so building the menu never waits on the network.
 /// `(id, loaded)`; `loaded` comes from the server's `/models` entries (STT Hub
 /// reports it; other servers simply show every model as not loaded).
-static REMOTE_MODELS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+/// `(id, loaded, streaming)`.
+static REMOTE_MODELS: Mutex<Vec<(String, bool, bool)>> = Mutex::new(Vec::new());
 
 /// Everything the tray *menu* (and tooltip) depends on. When two snapshots
 /// compare equal the menu is not rebuilt.
@@ -79,7 +80,7 @@ struct MenuInputs {
     /// The language submenu, when the selected model has languages to pick.
     language: Option<LanguageMenu>,
     /// adzol: models listed by the custom speech server's `/v1/models`.
-    remote_models: Vec<(String, bool)>,
+    remote_models: Vec<(String, bool, bool)>,
     /// adzol: the server model in use, when transcription is remote.
     remote_active: Option<String>,
     /// adzol: `host:port` of the custom speech server; empty when unset.
@@ -789,14 +790,16 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
                     None::<&str>,
                 )?)?;
             }
-            for (model, loaded) in &inputs.remote_models {
+            for (model, loaded, streaming) in &inputs.remote_models {
                 let is_active = inputs.remote_active.as_deref() == Some(model.as_str());
                 let item_id = format!("remote_model_select:{}", model);
-                let label = if *loaded {
-                    format!("{}   · {}", model, if ru { "в памяти" } else { "loaded" })
-                } else {
-                    model.clone()
-                };
+                let mut label = model.clone();
+                if *streaming {
+                    label.push_str(if ru { "   · поток" } else { "   · streaming" });
+                }
+                if *loaded {
+                    label.push_str(if ru { "   · в памяти" } else { "   · loaded" });
+                }
                 let item =
                     CheckMenuItem::with_id(app, &item_id, &label, true, is_active, None::<&str>)?;
                 model_submenu.append(&item)?;
@@ -1196,6 +1199,15 @@ pub fn unload_remote_model(app: &AppHandle) -> bool {
     true
 }
 
+/// adzol: whether the server lists `model` as streaming-capable.
+pub fn remote_model_streams(model: &str) -> bool {
+    REMOTE_MODELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(id, _, streaming)| id == model && *streaming)
+}
+
 /// adzol: open the custom speech server's own page (STT Hub: model list,
 /// status, picker) in the default browser.
 pub fn open_remote_page(app: &AppHandle) {
@@ -1249,7 +1261,10 @@ pub fn unload_remote_on_quit(app: &AppHandle) {
 }
 
 /// adzol: `(id, loaded)` from an OpenAI-compatible `/models` listing.
-async fn fetch_remote_models(base_url: &str, api_key: &str) -> Result<Vec<(String, bool)>, String> {
+async fn fetch_remote_models(
+    base_url: &str,
+    api_key: &str,
+) -> Result<Vec<(String, bool, bool)>, String> {
     let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
     let mut request = reqwest::Client::new()
         .get(&url)
@@ -1267,7 +1282,8 @@ async fn fetch_remote_models(base_url: &str, api_key: &str) -> Result<Vec<(Strin
         for entry in data {
             if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
                 let loaded = entry.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false);
-                models.push((id.to_string(), loaded));
+                let streaming = entry.get("streaming").and_then(|v| v.as_bool()).unwrap_or(false);
+                models.push((id.to_string(), loaded, streaming));
             }
         }
     }

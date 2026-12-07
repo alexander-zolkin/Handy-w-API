@@ -1429,7 +1429,7 @@ fn agreed_language(transcripts: &[Transcript]) -> Option<String> {
         .filter(|first| detected.all(|language| language.as_ref() == Some(first)))
 }
 
-fn emit_stream_text(app_handle: &AppHandle, committed: &str, tentative: &str) {
+pub(crate) fn emit_stream_text(app_handle: &AppHandle, committed: &str, tentative: &str) {
     let _ = StreamTextEvent {
         committed: committed.to_string(),
         tentative: tentative.to_string(),

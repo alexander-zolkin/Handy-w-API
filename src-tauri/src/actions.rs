@@ -529,6 +529,9 @@ impl ShortcutAction for TranscribeAction {
         let using_remote = settings
             .active_remote_speech_provider()
             .is_some_and(|_| !settings.active_remote_speech_model().trim().is_empty());
+        // adzol: a server model that streams natively gets live text while recording.
+        let remote_streaming = using_remote
+            && crate::tray::remote_model_streams(&settings.active_remote_speech_model());
 
         // Load ASR model and VAD model in parallel (local path only)
         let kickoff_started = Instant::now();
@@ -592,7 +595,7 @@ impl ShortcutAction for TranscribeAction {
                 .unwrap_or(false);
         let vad_policy = if !settings.vad_enabled {
             VadPolicy::Disabled
-        } else if model_supports_streaming {
+        } else if model_supports_streaming || remote_streaming {
             VadPolicy::Streaming
         } else {
             VadPolicy::Offline
@@ -614,7 +617,9 @@ impl ShortcutAction for TranscribeAction {
         // pill instead of an oversized transparent live window.
         let overlay_started = Instant::now();
         match settings.overlay_style {
-            OverlayStyle::Live if model_supports_streaming => utils::show_streaming_overlay(app),
+            OverlayStyle::Live if model_supports_streaming || remote_streaming => {
+                utils::show_streaming_overlay(app)
+            }
             OverlayStyle::Live | OverlayStyle::Minimal => show_recording_overlay(app),
             OverlayStyle::None => {} // show_overlay_state no-ops on None anyway
         }
@@ -629,6 +634,19 @@ impl ShortcutAction for TranscribeAction {
         );
         debug!("Microphone mode - always_on: {}", is_always_on);
 
+        if remote_streaming {
+            if let Some(provider) = settings.active_remote_speech_provider().cloned() {
+                let language = Some(settings.selected_language.trim().to_string())
+                    .filter(|l| !l.is_empty() && l != "auto");
+                crate::remote_stream::start(
+                    app,
+                    provider,
+                    settings.active_remote_speech_api_key(),
+                    settings.active_remote_speech_model(),
+                    language,
+                );
+            }
+        }
         let mut recording_error: Option<anyhow::Error> = None;
         let recording_start_time = Instant::now();
         match rm.try_start_recording(&binding_id, vad_policy) {
@@ -694,6 +712,7 @@ impl ShortcutAction for TranscribeAction {
             // Starting failed (for example due to blocked microphone permissions).
             // Revert UI state so we don't stay stuck in the recording overlay.
             tm.cancel_stream();
+            crate::remote_stream::cancel();
             set_tray_state(app, TrayIconState::Idle);
             if let Some(err) = recording_error {
                 notices::raise(
@@ -735,7 +754,10 @@ impl ShortcutAction for TranscribeAction {
         let style = get_settings(app).overlay_style;
         // Capture this before finalizing the stream so every later working state
         // targets the same overlay that was shown for this transcription.
-        let use_streaming_overlay = should_use_streaming_overlay(style, tm.is_streaming());
+        let use_streaming_overlay = should_use_streaming_overlay(
+            style,
+            tm.is_streaming() || crate::remote_stream::is_active(),
+        );
         if use_streaming_overlay {
             tm.emit_stream_working(StreamWorkKind::Transcribing);
         } else {
@@ -783,6 +805,7 @@ impl ShortcutAction for TranscribeAction {
                     // Tear down any streaming worker so its channel doesn't leak
                     // and block the next start_stream.
                     tm.cancel_stream();
+                    crate::remote_stream::cancel();
                     finish_without_text(&ah, input_silent, 0, stop_time);
                 } else {
                     // Save WAV concurrently with transcription
@@ -834,14 +857,29 @@ impl ShortcutAction for TranscribeAction {
                                 crate::llm_client::sanitized_url_for_log(&remote_provider.base_url),
                                 model
                             );
-                            crate::speech_client::transcribe_audio(
-                                &remote_provider,
-                                &api_key,
-                                &model,
-                                samples.clone(),
-                                Some(language),
-                            )
+                            // adzol: a live stream already holds the text;
+                            // otherwise (model doesn't stream, or the stream
+                            // failed) the recording goes as one request.
+                            let streamed = tauri::async_runtime::spawn_blocking(|| {
+                                crate::remote_stream::finish(Duration::from_secs(30))
+                            })
                             .await
+                            .ok()
+                            .flatten();
+                            let remote_text = match streamed {
+                                Some(text) => Ok(text),
+                                None => {
+                                    crate::speech_client::transcribe_audio(
+                                        &remote_provider,
+                                        &api_key,
+                                        &model,
+                                        samples.clone(),
+                                        Some(language),
+                                    )
+                                    .await
+                                }
+                            };
+                            remote_text
                             .map(|text| Transcription {
                                 text,
                                 language: Some(language_decision),

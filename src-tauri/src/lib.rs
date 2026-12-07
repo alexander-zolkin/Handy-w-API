@@ -28,6 +28,7 @@ mod settings;
 mod shortcut;
 mod signal_handle;
 mod speech_client;
+mod remote_stream;
 mod system_languages;
 mod transcription_coordinator;
 mod transcription_hook;
