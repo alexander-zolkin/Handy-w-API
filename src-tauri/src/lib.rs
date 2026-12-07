@@ -317,6 +317,10 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                 tray::copy_last_transcript(app);
             }
             "unload_model" => {
+                // adzol: a server model is unloaded on the server.
+                if tray::unload_remote_model(app) {
+                    return;
+                }
                 let transcription_manager = app.state::<Arc<TranscriptionManager>>();
                 if !transcription_manager.is_model_loaded() {
                     log::warn!("No model is currently loaded.");

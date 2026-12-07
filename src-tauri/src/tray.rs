@@ -800,7 +800,8 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
             app,
             "unload_model",
             &strings.unload_model,
-            inputs.model_loaded && !inputs.models_locked,
+            // adzol: with a server model active, Unload frees it on the server.
+            (inputs.model_loaded || inputs.remote_active.is_some()) && !inputs.models_locked,
             None::<&str>,
         )?;
 
@@ -1134,6 +1135,44 @@ fn host_of(url: &str) -> String {
     let url = url.trim();
     let rest = url.split("://").nth(1).unwrap_or(url);
     rest.split('/').next().unwrap_or("").to_string()
+}
+
+/// adzol: when transcription goes to the custom speech server, "Unload Model"
+/// asks the server to free that model (STT Hub: `POST {base}/models/unload`,
+/// form field `model`). Returns false when transcription is local.
+pub fn unload_remote_model(app: &AppHandle) -> bool {
+    let settings = settings::get_settings(app);
+    let Some(provider) = settings.active_remote_speech_provider().cloned() else {
+        return false;
+    };
+    let model = settings.active_remote_speech_model();
+    if model.trim().is_empty() {
+        return false;
+    }
+    let api_key = settings.active_remote_speech_api_key();
+    let url = format!("{}/models/unload", provider.base_url.trim().trim_end_matches('/'));
+    tauri::async_runtime::spawn(async move {
+        let form = reqwest::multipart::Form::new().text("model", model.clone());
+        let mut request = reqwest::Client::new()
+            .post(&url)
+            .multipart(form)
+            .timeout(std::time::Duration::from_secs(30));
+        if !api_key.trim().is_empty() {
+            request = request.bearer_auth(api_key.trim());
+        }
+        match request.send().await {
+            Ok(response) if response.status().is_success() => {
+                info!("Remote speech model {} unloaded via tray", model)
+            }
+            Ok(response) => warn!(
+                "Remote speech server refused to unload {}: {}",
+                model,
+                response.status()
+            ),
+            Err(e) => warn!("Remote speech unload of {} failed: {}", model, e),
+        }
+    });
+    true
 }
 
 /// Refresh the custom speech server's model list once a minute in the
