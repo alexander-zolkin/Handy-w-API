@@ -388,6 +388,8 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                     .insert("custom".to_string(), model.clone());
                 settings::write_settings(app, current);
                 log::info!("Remote speech model switched to {} via tray.", model);
+                // Load it on the server now, not on the first dictation.
+                tray::request_remote_load(app, &model);
                 // The local model is no longer used; give its memory back.
                 let tm = app.state::<Arc<TranscriptionManager>>();
                 if tm.is_model_loaded() && tm.ensure_model_unlocked().is_ok() {

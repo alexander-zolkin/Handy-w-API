@@ -532,6 +532,20 @@ impl ShortcutAction for TranscribeAction {
         // adzol: a server model that streams natively gets live text while recording.
         let remote_streaming = using_remote
             && crate::tray::remote_model_streams(&settings.active_remote_speech_model());
+        // adzol: a server model that isn't loaded is loaded now; Handy shows its
+        // "Loading model" state and the start cue waits until the model is ready.
+        let remote_loading = using_remote
+            && settings
+                .active_remote_speech_provider()
+                .cloned()
+                .is_some_and(|provider| {
+                    !crate::remote_stream::ensure_loaded(
+                        app,
+                        &provider,
+                        &settings.active_remote_speech_api_key(),
+                        &settings.active_remote_speech_model(),
+                    )
+                });
 
         // Load ASR model and VAD model in parallel (local path only)
         let kickoff_started = Instant::now();
@@ -684,6 +698,13 @@ impl ShortcutAction for TranscribeAction {
                         return;
                     }
 
+                    if remote_loading {
+                        // adzol: no "speak now" cue while the server model loads.
+                        crate::remote_stream::wait_until_loaded(Duration::from_secs(180));
+                        if !rm_clone.is_recording_readiness_current(generation) {
+                            return;
+                        }
+                    }
                     debug!("Microphone is receiving samples; recording is ready");
                     utils::emit_recording_ready(&app_clone);
 
