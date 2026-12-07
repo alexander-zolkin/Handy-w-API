@@ -52,6 +52,10 @@ impl TrayIconState {
     }
 }
 
+/// adzol: model ids offered by the custom (OpenAI-compatible) speech server,
+/// refreshed in the background so building the menu never waits on the network.
+static REMOTE_MODELS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// Everything the tray *menu* (and tooltip) depends on. When two snapshots
 /// compare equal the menu is not rebuilt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +76,12 @@ struct MenuInputs {
     update_checks_enabled: bool,
     /// The language submenu, when the selected model has languages to pick.
     language: Option<LanguageMenu>,
+    /// adzol: models listed by the custom speech server's `/v1/models`.
+    remote_models: Vec<String>,
+    /// adzol: the server model in use, when transcription is remote.
+    remote_active: Option<String>,
+    /// adzol: `host:port` of the custom speech server; empty when unset.
+    remote_host: String,
 }
 
 /// What the language submenu shows: `(code, name)` entries, with codes as
@@ -381,6 +391,23 @@ fn compute_desired(app: &AppHandle, icon_state: TrayIconState) -> TrayDesired {
             })
     };
 
+    let remote_host = settings
+        .remote_speech_provider("custom")
+        .map(|provider| host_of(&provider.base_url))
+        .unwrap_or_default();
+    let remote_models = if remote_host.is_empty() {
+        Vec::new()
+    } else {
+        REMOTE_MODELS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    };
+    let remote_active = settings
+        .active_remote_speech_provider()
+        .map(|_| settings.active_remote_speech_model())
+        .filter(|model| !model.trim().is_empty());
+
     TrayDesired {
         icon_path: get_icon_path(theme, icon_state, badge),
         menu: MenuInputs {
@@ -394,6 +421,9 @@ fn compute_desired(app: &AppHandle, icon_state: TrayIconState) -> TrayDesired {
             locale: settings.app_language,
             update_checks_enabled: settings.update_checks_enabled,
             language,
+            remote_models,
+            remote_active,
+            remote_host,
         },
     }
 }
@@ -618,7 +648,7 @@ fn version_label() -> String {
     if cfg!(debug_assertions) {
         format!("Handy v{} (Dev)", env!("CARGO_PKG_VERSION"))
     } else {
-        format!("Handy v{}", env!("CARGO_PKG_VERSION"))
+        format!("Handy v{} (adzol)", env!("CARGO_PKG_VERSION"))
     }
 }
 
@@ -711,20 +741,59 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
         )?
     } else {
         // Build model submenu — label is the active model name
-        let submenu_label = inputs
-            .downloaded_models
-            .iter()
-            .find(|(id, _)| *id == inputs.selected_model)
-            .map(|(_, name)| name.clone())
-            .unwrap_or_else(|| strings.model.clone());
+        let submenu_label = match &inputs.remote_active {
+            Some(model) => model.clone(),
+            None => inputs
+                .downloaded_models
+                .iter()
+                .find(|(id, _)| *id == inputs.selected_model)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| strings.model.clone()),
+        };
 
         let model_submenu =
             Submenu::with_id(app, "model_submenu", &submenu_label, !inputs.models_locked)?;
         for (id, name) in &inputs.downloaded_models {
-            let is_active = *id == inputs.selected_model;
+            let is_active = inputs.remote_active.is_none() && *id == inputs.selected_model;
             let item_id = format!("model_select:{}", id);
             let item = CheckMenuItem::with_id(app, &item_id, name, true, is_active, None::<&str>)?;
             model_submenu.append(&item)?;
+        }
+        // adzol: the custom speech server's models, after the local ones.
+        if !inputs.remote_host.is_empty() {
+            let ru = inputs.locale.starts_with("ru");
+            if !inputs.downloaded_models.is_empty() {
+                model_submenu.append(&separator()?)?;
+            }
+            let header = if ru {
+                format!("Сервер {}", inputs.remote_host)
+            } else {
+                format!("Server {}", inputs.remote_host)
+            };
+            model_submenu.append(&MenuItem::with_id(
+                app,
+                "remote_header",
+                &header,
+                false,
+                None::<&str>,
+            )?)?;
+            if inputs.remote_models.is_empty() {
+                let label = if ru { "(нет ответа)" } else { "(not reachable)" };
+                model_submenu.append(&MenuItem::with_id(
+                    app,
+                    "remote_unavailable",
+                    label,
+                    false,
+                    None::<&str>,
+                )?)?;
+            }
+            for model in &inputs.remote_models {
+                let is_active = inputs.remote_active.as_deref() == Some(model.as_str());
+                let item_id = format!("remote_model_select:{}", model);
+                let item =
+                    CheckMenuItem::with_id(app, &item_id, model, true, is_active, None::<&str>)?;
+                model_submenu.append(&item)?;
+            }
         }
 
         let unload_model_i = MenuItem::with_id(
@@ -989,6 +1058,9 @@ mod tests {
             locale: "en".to_string(),
             update_checks_enabled: true,
             language: None,
+            remote_models: Vec::new(),
+            remote_active: None,
+            remote_host: String::new(),
         }
     }
 
@@ -1052,5 +1124,59 @@ mod tests {
     #[test]
     fn idle_and_busy_menus_differ() {
         assert_ne!(inputs(false), inputs(true));
+    }
+}
+
+// ---------------------------------------------------------------- adzol fork
+
+/// `host:port` of a base URL such as `http://127.0.0.1:8010/v1`.
+fn host_of(url: &str) -> String {
+    let url = url.trim();
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    rest.split('/').next().unwrap_or("").to_string()
+}
+
+/// Refresh the custom speech server's model list once a minute in the
+/// background; the tray menu is rebuilt only when the list changes.
+pub fn spawn_remote_model_refresher(app: &AppHandle) {
+    let app = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("remote-models".into())
+        .spawn(move || loop {
+            tauri::async_runtime::block_on(refresh_remote_models(&app));
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        });
+}
+
+pub async fn refresh_remote_models(app: &AppHandle) {
+    let settings = settings::get_settings(app);
+    let models = match settings.remote_speech_provider("custom") {
+        Some(provider) if !provider.base_url.trim().is_empty() => {
+            let key = settings
+                .remote_speech_api_keys
+                .get("custom")
+                .cloned()
+                .unwrap_or_default();
+            match crate::speech_client::fetch_models(provider, &key).await {
+                Ok(models) => models,
+                Err(e) => {
+                    debug!("Remote speech models unavailable: {}", e);
+                    Vec::new()
+                }
+            }
+        }
+        _ => Vec::new(),
+    };
+    let changed = {
+        let mut cached = REMOTE_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+        if *cached != models {
+            *cached = models;
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        update_tray_menu(app);
     }
 }

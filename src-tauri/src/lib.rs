@@ -32,6 +32,8 @@ mod system_languages;
 mod transcription_coordinator;
 mod transcription_hook;
 mod tray;
+#[cfg(target_os = "windows")]
+mod tray_focus;
 mod tray_i18n;
 mod utils;
 pub mod webkit_renderer;
@@ -272,19 +274,18 @@ fn initialize_core_logic(app_handle: &AppHandle) {
             .show_menu_on_left_click(false)
             .on_tray_icon_event(|tray, event| {
                 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
-                let opens_window = matches!(
-                    event,
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } | TrayIconEvent::DoubleClick {
-                        button: MouseButton::Left,
-                        ..
-                    }
-                );
-                if opens_window {
-                    show_main_window(tray.app_handle());
+                // adzol: a left click starts/stops dictation, like the shortcut.
+                // Focus goes back to the window the user was typing in, so the
+                // transcript is pasted there and not into the taskbar.
+                // Settings stay one right click away.
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = event
+                {
+                    crate::tray_focus::restore();
+                    signal_handle::send_transcription_input(tray.app_handle(), "transcribe", "tray");
                 }
             });
     }
@@ -339,8 +340,19 @@ fn initialize_core_logic(app_handle: &AppHandle) {
             }
             id if id.starts_with("model_select:") => {
                 let model_id = id.strip_prefix("model_select:").unwrap().to_string();
+                // adzol: a local model in the tray means "transcribe locally".
+                let mut current = settings::get_settings(app);
+                let was_remote = current.remote_speech_provider_id != "none";
+                if was_remote {
+                    current.remote_speech_provider_id = "none".to_string();
+                    settings::write_settings(app, current);
+                    log::info!("Remote speech off via tray (local model chosen).");
+                }
                 let current_model = settings::get_settings(app).selected_model;
                 if model_id == current_model {
+                    if was_remote {
+                        tray::update_tray_menu(app);
+                    }
                     return;
                 }
                 let app_clone = app.clone();
@@ -355,6 +367,23 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                     }
                     tray::update_tray_menu(&app_clone);
                 });
+            }
+            id if id.starts_with("remote_model_select:") => {
+                // adzol: pick a model served by the custom OpenAI-compatible endpoint.
+                let model = id.strip_prefix("remote_model_select:").unwrap().to_string();
+                let mut current = settings::get_settings(app);
+                current.remote_speech_provider_id = "custom".to_string();
+                current
+                    .remote_speech_models
+                    .insert("custom".to_string(), model.clone());
+                settings::write_settings(app, current);
+                log::info!("Remote speech model switched to {} via tray.", model);
+                // The local model is no longer used; give its memory back.
+                let tm = app.state::<Arc<TranscriptionManager>>();
+                if tm.is_model_loaded() && tm.ensure_model_unlocked().is_ok() {
+                    tm.request_unload();
+                }
+                tray::update_tray_menu(app);
             }
             id if id.starts_with("language_select:") => {
                 let language = id.strip_prefix("language_select:").unwrap().to_string();
@@ -375,6 +404,11 @@ fn initialize_core_logic(app_handle: &AppHandle) {
 
     // Initialize tray menu with idle state
     tray::update_tray_menu(app_handle);
+    // adzol: models of the custom speech server for the tray, and the focus
+    // tracker behind "tray click = dictation".
+    tray::spawn_remote_model_refresher(app_handle);
+    #[cfg(target_os = "windows")]
+    crate::tray_focus::start();
 
     // Apply show_tray_icon setting
     let settings = settings::get_settings(app_handle);
