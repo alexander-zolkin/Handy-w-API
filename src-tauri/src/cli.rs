@@ -24,6 +24,11 @@ pub struct CliArgs {
     #[arg(long)]
     pub cancel: bool,
 
+    /// adzol: transcribe with this model of the custom speech server and start
+    /// loading it (sent to running instance; applied at startup otherwise)
+    #[arg(long, value_name = "ID")]
+    pub server_model: Option<String>,
+
     /// Enable debug mode with verbose logging
     #[arg(long)]
     pub debug: bool,

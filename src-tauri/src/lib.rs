@@ -202,6 +202,30 @@ fn should_force_show_permissions_window(app: &AppHandle) -> bool {
     false
 }
 
+/// adzol: transcribe with `model` of the custom OpenAI-compatible endpoint
+/// (tray menu and `--server-model`).
+fn select_server_model(app: &AppHandle, model: &str, source: &str) {
+    let model = model.trim();
+    if model.is_empty() {
+        return;
+    }
+    let mut current = settings::get_settings(app);
+    current.remote_speech_provider_id = "custom".to_string();
+    current
+        .remote_speech_models
+        .insert("custom".to_string(), model.to_string());
+    settings::write_settings(app, current);
+    log::info!("Remote speech model switched to {} via {}.", model, source);
+    // Load it on the server now, not on the first dictation.
+    tray::request_remote_load(app, model);
+    // The local model is no longer used; give its memory back.
+    let tm = app.state::<Arc<TranscriptionManager>>();
+    if tm.is_model_loaded() && tm.ensure_model_unlocked().is_ok() {
+        tm.request_unload();
+    }
+    tray::update_tray_menu(app);
+}
+
 fn initialize_core_logic(app_handle: &AppHandle) {
     // Note: Enigo (keyboard/mouse simulation) is NOT initialized here.
     // The frontend is responsible for calling the `initialize_enigo` command
@@ -380,22 +404,8 @@ fn initialize_core_logic(app_handle: &AppHandle) {
             }
             id if id.starts_with("remote_model_select:") => {
                 // adzol: pick a model served by the custom OpenAI-compatible endpoint.
-                let model = id.strip_prefix("remote_model_select:").unwrap().to_string();
-                let mut current = settings::get_settings(app);
-                current.remote_speech_provider_id = "custom".to_string();
-                current
-                    .remote_speech_models
-                    .insert("custom".to_string(), model.clone());
-                settings::write_settings(app, current);
-                log::info!("Remote speech model switched to {} via tray.", model);
-                // Load it on the server now, not on the first dictation.
-                tray::request_remote_load(app, &model);
-                // The local model is no longer used; give its memory back.
-                let tm = app.state::<Arc<TranscriptionManager>>();
-                if tm.is_model_loaded() && tm.ensure_model_unlocked().is_ok() {
-                    tm.request_unload();
-                }
-                tray::update_tray_menu(app);
+                let model = id.strip_prefix("remote_model_select:").unwrap();
+                select_server_model(app, model, "tray");
             }
             id if id.starts_with("language_select:") => {
                 let language = id.strip_prefix("language_select:").unwrap().to_string();
@@ -419,6 +429,10 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     // adzol: models of the custom speech server for the tray, and the focus
     // tracker behind "tray click = dictation".
     tray::spawn_remote_model_refresher(app_handle);
+    let server_model = app_handle.state::<CliArgs>().server_model.clone();
+    if let Some(model) = server_model {
+        select_server_model(app_handle, &model, "CLI");
+    }
     #[cfg(target_os = "windows")]
     crate::tray_focus::start();
 
@@ -969,6 +983,15 @@ pub fn run(cli_args: CliArgs) {
                 signal_handle::send_transcription_input(app, "transcribe_with_post_process", "CLI");
             } else if args.iter().any(|a| a == "--cancel") {
                 crate::utils::cancel_current_operation(app);
+            } else if args.iter().any(|a| a.starts_with("--server-model")) {
+                match <CliArgs as clap::Parser>::try_parse_from(&args) {
+                    Ok(parsed) => {
+                        if let Some(model) = parsed.server_model {
+                            select_server_model(app, &model, "CLI");
+                        }
+                    }
+                    Err(e) => log::warn!("Ignored bad --server-model arguments: {}", e),
+                }
             } else {
                 // A second process was launched without remote-control flags
                 // (e.g. the binary run from a shell). On macOS, relaunching the
